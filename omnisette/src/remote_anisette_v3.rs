@@ -75,10 +75,6 @@ fn base64_encode(data: &[u8]) -> String {
     general_purpose::STANDARD.encode(data)
 }
 
-fn base64_decode(data: &str) -> Vec<u8> {
-    general_purpose::STANDARD.decode(data.trim()).unwrap()
-}
-
 
 #[derive(Serialize, Deserialize)]
 pub struct AnisetteState {
@@ -228,16 +224,23 @@ impl AnisetteClient {
             }
         }
 
-        let headers = http_client.post(path)
+        let resp = http_client.post(path)
             .json(&body)
-            .send().await?
-            .json::<AnisetteHeaders>().await?;
+            .send().await?;
+        // Read the text before parsing it: a broken host answers with an HTML
+        // error page, and reqwest's own JSON error keeps neither status nor text.
+        let status = resp.status();
+        let text = resp.text().await?;
+        let headers: AnisetteHeaders = serde_json::from_str(&text).map_err(|e| {
+            let snippet: String = text.chars().take(200).collect();
+            AnisetteError::ServerError(format!("HTTP {status}, unreadable reply ({e}): {snippet}"))
+        })?;
         match headers {
             AnisetteHeaders::GetHeadersError { message } => {
                 if message.contains("-45061") {
                     Err(AnisetteError::AnisetteNotProvisioned)
                 } else {
-                    panic!("Unknown error {}", message)
+                    Err(AnisetteError::ServerError(message))
                 }
             },
             AnisetteHeaders::Headers { machine_id, one_time_password, routing_info } => {
@@ -287,8 +290,12 @@ impl AnisetteClient {
         }
 
         loop {
-            let Some(Ok(data)) = connection.next().await else {
-                continue
+            // A socket dropped without a Close frame yields one error, then `None`
+            // forever: `continue` on those spun here, never yielding, holding the lock.
+            let data = match connection.next().await {
+                Some(Ok(data)) => data,
+                Some(Err(e)) => return Err(e.into()),
+                None => return Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed.into()),
             };
             if data.is_text() {
                 let txt = data.to_text().unwrap();
@@ -350,7 +357,11 @@ impl AnisetteClient {
                     },
                     ProvisionInput::ProvisioningSuccess { adi_pb } => {
                         debug!("ProvisioningSuccess");
-                        state.adi_pb = Some(base64_decode(&adi_pb));
+                        // The server's bytes: a malformed adi_pb is its error, not our panic.
+                        let adi_pb = general_purpose::STANDARD.decode(adi_pb.trim()).map_err(|e| {
+                            AnisetteError::ServerError(format!("provisioning sent an adi_pb that is not base64: {e}"))
+                        })?;
+                        state.adi_pb = Some(adi_pb);
                         connection.close(None).await?;
                         break;
                     }
@@ -410,14 +421,13 @@ impl AnisetteProvider for RemoteAnisetteProviderV3 {
         }
         let data = match client.get_headers(&state).await {
             Ok(data) => data,
-            Err(err) => {
-                if matches!(err, AnisetteError::AnisetteNotProvisioned) {
-                    state.adi_pb = None;
-                    client.provision(state).await?;
-                    plist::to_file_xml(config_path, state)?;
-                    client.get_headers(&state).await?
-                } else { panic!() }
+            Err(AnisetteError::AnisetteNotProvisioned) => {
+                state.adi_pb = None;
+                client.provision(state).await?;
+                plist::to_file_xml(config_path, state)?;
+                client.get_headers(&state).await?
             },
+            Err(err) => return Err(err),
         };
         Ok(data.get_headers())
     }
@@ -425,3 +435,70 @@ impl AnisetteProvider for RemoteAnisetteProviderV3 {
 
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serves one HTTP response with `body`, then closes.
+    async fn one_shot_server(body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 8192];
+            let _ = socket.read(&mut request).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body,
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        url
+    }
+
+    fn provisioned_state() -> AnisetteState {
+        AnisetteState { adi_pb: Some(vec![1, 2, 3]), ..AnisetteState::default() }
+    }
+
+    // A panic here takes down the caller's whole task, and the server's message
+    // dies with it: the only thing left to report is "failed unexpectedly".
+    #[tokio::test]
+    async fn unknown_server_error_is_returned_with_its_message() {
+        let url = one_shot_server(r#"{"result":"GetHeadersError","message":"-45054 something new"}"#).await;
+        let client = AnisetteClient::new(url, LoginClientInfo::default()).await.unwrap();
+
+        let err = client.get_headers(&provisioned_state()).await.err().expect("must be an error");
+
+        assert!(matches!(err, AnisetteError::ServerError(ref m) if m.contains("-45054")), "{err:?}");
+    }
+
+    // The provider re-provisions on -45061 and used to panic on anything else,
+    // so a flaky anisette host (an HTML error page, a dropped connection) killed
+    // the login instead of failing it. The error must carry the page's text too,
+    // or the cause is lost all the same.
+    #[tokio::test]
+    async fn provider_returns_a_broken_server_response_as_an_error() {
+        let url = one_shot_server("<html>502 Bad Gateway</html>").await;
+        let dir = std::env::temp_dir().join(format!("omnisette-test-{}", std::process::id()));
+        let mut provider = RemoteAnisetteProviderV3::new(url, LoginClientInfo::default(), dir.clone());
+        provider.state = Some(provisioned_state());
+
+        let result = provider.get_anisette_headers().await;
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(matches!(result, Err(AnisetteError::ServerError(ref m)) if m.contains("502 Bad Gateway")), "{result:?}");
+    }
+
+    // -45061 is the one message the provider recovers from by re-provisioning.
+    #[tokio::test]
+    async fn not_provisioned_is_still_recognised() {
+        let url = one_shot_server(r#"{"result":"GetHeadersError","message":"-45061"}"#).await;
+        let client = AnisetteClient::new(url, LoginClientInfo::default()).await.unwrap();
+
+        let err = client.get_headers(&provisioned_state()).await.err().expect("must be an error");
+
+        assert!(matches!(err, AnisetteError::AnisetteNotProvisioned), "{err:?}");
+    }
+}
