@@ -4,12 +4,19 @@ use num_bigint::BigUint;
 use crate::types::SrpGroup;
 
 // u = H(PAD(A) | PAD(B))
-pub fn compute_u<D: Digest>(a_pub: &[u8], b_pub: &[u8]) -> BigUint {
+pub fn compute_u<D: Digest>(a_pub: &[u8], b_pub: &[u8], params: &SrpGroup, rfc5054: bool) -> BigUint {
     let mut u = D::new();
-    u.update(a_pub);
-    u.update(b_pub);
+    if rfc5054 {
+        let len = params.n.to_bytes_be().len();
+        u.update(left_pad(a_pub, len));
+        u.update(left_pad(b_pub, len));
+    } else {
+        u.update(a_pub);
+        u.update(b_pub);
+    }
     BigUint::from_bytes_be(&u.finalize())
 }
+
 
 // k = H(N | PAD(g))
 pub fn compute_k<D: Digest>(params: &SrpGroup) -> BigUint {
@@ -34,12 +41,17 @@ pub fn compute_m1<D: Digest>(
     username: &[u8],
     salt: &[u8],
     params: &SrpGroup,
+    rfc5054: bool,
 ) -> Output<D> {
     let n = params.n.to_bytes_be();
     let g_bytes = params.g.to_bytes_be();
-    //pad g and n to the same length
-    let mut g = vec![0; n.len() - g_bytes.len()];
-    g.extend_from_slice(&g_bytes);
+    let g = if rfc5054 {
+        g_bytes                                   // H(g): g unpadded (srptools / HAP)
+    } else {
+        let mut g = vec![0; n.len() - g_bytes.len()];
+        g.extend_from_slice(&g_bytes);            // H(PAD(g)): existing behaviour (Circle / GSA)
+        g
+    };
 
     // Compute the hash of n and g
     let mut g_hash = D::digest(&g);
@@ -58,6 +70,12 @@ pub fn compute_m1<D: Digest>(
     d.update(b_pub);
     d.update(key);
     d.finalize()
+}
+
+pub(crate) fn left_pad(v: &[u8], len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len.saturating_sub(v.len())];
+    out.extend_from_slice(v);
+    out
 }
 
 // M2 = H(A, M1, K)

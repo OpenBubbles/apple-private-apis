@@ -78,6 +78,11 @@ pub trait AnisetteProvider {
             Err(AnisetteError::MissingLibraries)
         }
     }
+    fn get_device_id(&mut self) -> impl std::future::Future<Output = Result<String, AnisetteError>> + Send {
+        async {
+            Err(AnisetteError::MissingLibraries)
+        }
+    }
 }
 
 #[cfg(all(not(target_os = "macos"), feature = "remote-anisette-v3"))]
@@ -91,9 +96,9 @@ pub fn default_provider(info: LoginClientInfo, path: PathBuf) -> ArcAnisetteClie
     ))))
 }
 
-#[cfg(all(not(target_os = "macos"), feature = "remote-clearadi"))]
+#[cfg(all(feature = "remote-clearadi"))]
 pub type DefaultAnisetteProvider = ClearADIClient;
-#[cfg(all(not(target_os = "macos"), feature = "remote-clearadi"))]
+#[cfg(all(feature = "remote-clearadi"))]
 pub fn default_provider(info: LoginClientInfo, path: PathBuf) -> ArcAnisetteClient<DefaultAnisetteProvider> {
     Arc::new(Mutex::new(AnisetteClient::new(ClearADIClient {
         login_info: info,
@@ -119,12 +124,12 @@ async fn test_adi() {
 }
 
 
-#[cfg(target_os = "macos")]
-pub type DefaultAnisetteProvider = AOSKitAnisetteProvider<'static>;
-#[cfg(target_os = "macos")]
-pub fn default_provider(info: LoginClientInfo, path: PathBuf) -> ArcAnisetteClient<DefaultAnisetteProvider> {
-    Arc::new(Mutex::new(AnisetteClient::new(AOSKitAnisetteProvider::new().expect("Failed to load anisette provider?"))))
-}
+// #[cfg(target_os = "macos")]
+// pub type DefaultAnisetteProvider = AOSKitAnisetteProvider<'static>;
+// #[cfg(target_os = "macos")]
+// pub fn default_provider(info: LoginClientInfo, path: PathBuf) -> ArcAnisetteClient<DefaultAnisetteProvider> {
+//     Arc::new(Mutex::new(AnisetteClient::new(AOSKitAnisetteProvider::new().expect("Failed to load anisette provider?"))))
+// }
 
 pub type ArcAnisetteClient<T> = Arc<Mutex<AnisetteClient<T>>>;
 

@@ -129,6 +129,7 @@ impl<'a, D: Digest> SrpServer<'a, D> {
         a_pub: &[u8],
         username: &[u8],
         salt: &[u8],
+        rfc5054: bool,
     ) -> Result<SrpServerVerifier<D>, SrpAuthError> {
         let b = BigUint::from_bytes_be(b);
         let v = BigUint::from_bytes_be(v);
@@ -142,7 +143,7 @@ impl<'a, D: Digest> SrpServer<'a, D> {
             return Err(SrpAuthError::IllegalParameter("a_pub".to_owned()));
         }
 
-        let u = compute_u::<D>(&a_pub.to_bytes_be(), &b_pub.to_bytes_be());
+        let u = compute_u::<D>(&a_pub.to_bytes_be(), &b_pub.to_bytes_be(), self.params, rfc5054);
 
         let key = self.compute_premaster_secret(&a_pub, &v, &u, &b);
 
@@ -155,6 +156,7 @@ impl<'a, D: Digest> SrpServer<'a, D> {
             username,
             salt,
             self.params,
+            rfc5054
         );
 
         let m2 = compute_m2::<D>(&a_pub.to_bytes_be(), &m1, &key);

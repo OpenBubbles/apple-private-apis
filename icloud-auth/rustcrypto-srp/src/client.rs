@@ -185,6 +185,7 @@ impl<'a, D: Digest> SrpClient<'a, D> {
         salt: &[u8],
         b_pub: &[u8],
         is_gsa_empty_hash: bool,
+        rfc5054: bool
     ) -> Result<SrpClientVerifier<D>, SrpAuthError> {
         let a = BigUint::from_bytes_be(a);
         // let a_pub = BigUint::from_bytes_be(&a_pub_bytes);
@@ -197,7 +198,7 @@ impl<'a, D: Digest> SrpClient<'a, D> {
             return Err(SrpAuthError::IllegalParameter("b_pub".to_owned()));
         }
 
-        let u = compute_u::<D>(&a_pub.to_bytes_be(), &b_pub.to_bytes_be());
+        let u = compute_u::<D>(&a_pub.to_bytes_be(), &b_pub.to_bytes_be(), self.params, rfc5054);
         let k = compute_k::<D>(self.params);
         let identity_hash = Self::compute_identity_hash(if is_gsa_empty_hash { &[] } else { username }, password);
         let x = Self::compute_x(identity_hash.as_slice(), salt);
@@ -212,6 +213,7 @@ impl<'a, D: Digest> SrpClient<'a, D> {
             username,
             salt,
             self.params,
+            rfc5054
         );
 
         let m2 = compute_m2::<D>(&a_pub.to_bytes_be(), &m1, &key);

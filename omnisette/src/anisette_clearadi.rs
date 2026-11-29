@@ -309,7 +309,6 @@ impl ClearADIClient {
 impl AnisetteProvider for ClearADIClient {
     async fn get_2fa_code(&mut self) -> Result<u32, AnisetteError> {
         fs::create_dir_all(&self.configuration_path)?;
-        
         let config_path = self.configuration_path.join("state.plist");
         let mut state = if let Ok(text) = plist::from_file(&config_path) {
             text
@@ -331,7 +330,6 @@ impl AnisetteProvider for ClearADIClient {
 
     async fn get_anisette_headers(&mut self) -> Result<HashMap<String, String>, AnisetteError> {
         fs::create_dir_all(&self.configuration_path)?;
-        
         let config_path = self.configuration_path.join("state.plist");
         let mut state = if let Ok(text) = plist::from_file(&config_path) {
             text
@@ -355,5 +353,22 @@ impl AnisetteProvider for ClearADIClient {
             },
         };
         Ok(data.get_headers())
+    }
+
+    async fn get_device_id(&mut self) -> Result<String, AnisetteError> {
+        fs::create_dir_all(&self.configuration_path)?;
+        let config_path = self.configuration_path.join("state.plist");
+        let mut state = if let Ok(text) = plist::from_file(&config_path) {
+            text
+        } else {
+            AnisetteState::new()
+        };
+        
+        if !state.is_provisioned() {
+            self.provision(&mut state).await?;
+            plist::to_file_xml(&config_path, &state)?;
+        }
+
+        Ok(state.device_id())
     }
 }

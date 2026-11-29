@@ -1,4 +1,4 @@
-use crate::Error;
+use crate::{Error, client::CompanionDeviceInfo};
 use omnisette::{AnisetteClient, AnisetteHeaders, AnisetteProvider, LoginClientInfo};
 use plist::{Dictionary, Value};
 use std::{collections::HashMap, time::SystemTime};
@@ -108,7 +108,7 @@ impl AnisetteData {
         .collect()
     }
 
-    pub fn get_cpd_data(&self, request: &str) -> Dictionary {
+    pub fn get_cpd_data(&self, request: &str, is_ck: bool, companion: &Option<CompanionDeviceInfo>) -> Dictionary {
         const ACCEPTABLE_HEADERS: &[&'static str] = &[
             "X-Apple-I-Client-Time",
             "X-Apple-I-MD",
@@ -131,7 +131,8 @@ impl AnisetteData {
                 ("loc", "en_US"),
                 ("svct", &self.client_info.ak_context_type),
                 
-            ].into_iter().map(|(a, b)| (a.to_string(), Value::String(b.to_string()))))
+            ].into_iter().chain(companion.as_ref().map(|i| i.companion_body()).unwrap_or_default())
+                .map(|(a, b)| (a.to_string(), Value::String(b.to_string()))))
             .chain([
                 ("X-Apple-Offer-Security-Upgrade", Value::Boolean(true)),
                 ("at", Value::Integer(0.into())),
@@ -140,10 +141,11 @@ impl AnisetteData {
                 ("fcd", Value::Boolean(true)),
                 ("icdrsDisabled", Value::Boolean(false)),
                 ("icscrec", Value::Boolean(true)),
-                ("pbe", Value::Boolean(false)),
+                ("pbe", Value::Boolean(companion.is_some())),
                 ("prkgen", Value::Boolean(true)),
                 ("webAccessEnabled", Value::Boolean(false)),
-            ].into_iter().map(|(a, b)| (a.to_string(), b))
+            ].into_iter()
+            .chain(if is_ck { Some(("ckauth", Value::Boolean(true))) } else { None }).map(|(a, b)| (a.to_string(), b))
         ).chain(self.client_info.hardware_headers.clone().into_iter().map(|(a, b)| (a, Value::String(b)))).collect()
     }
 

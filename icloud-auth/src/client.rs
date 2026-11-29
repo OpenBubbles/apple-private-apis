@@ -89,6 +89,21 @@ pub struct AuthTokenRequest {
     request: AuthTokenRequestBody,
 }
 
+pub fn bin_deserialize_opt_vec<'de, D>(d: D) -> Result<Option<Vec<u8>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let s: Option<Data> = Deserialize::deserialize(d)?;
+    Ok(s.map(|i| i.into()))
+}
+
+pub fn bin_serialize_opt_vec<S>(x: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    x.clone().map(|i| Data::new(i)).serialize(s)
+}
+
 pub fn bin_serialize<S>(x: &[u8], s: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
@@ -110,8 +125,10 @@ pub struct PersistAccountData {
     pub first_name: Option<String>,
     pub last_name: Option<String>,
     
-    #[serde(serialize_with = "bin_serialize", deserialize_with = "bin_deserialize")]
-    pub hashed_password: Vec<u8>,
+    #[serde(serialize_with = "bin_serialize_opt_vec", deserialize_with = "bin_deserialize_opt_vec", default)]
+    pub hashed_password: Option<Vec<u8>>,
+    pub continuation_key: Option<String>,
+    pub password_reset_key: Option<String>,
     pub postdata_done: Option<bool>,
     
     pub tokens: HashMap<String, FetchedToken>,
@@ -128,7 +145,17 @@ impl PersistAccountData {
 
     fn parse_hb_header(&mut self, data: &str) {
         let decoded = String::from_utf8(base64::decode(data).unwrap()).unwrap();
-        self.tokens.insert("com.apple.gs.idms.hb".to_string(), FetchedToken { token: decoded.split(":").nth(1).unwrap().to_string(), expiration: SystemTime::now() + Duration::from_secs(decoded.split(":").nth(2).map(|a| a.parse::<u64>().expect("Bad hb format")).unwrap_or(300)) });
+        self.tokens.insert("com.apple.gs.idms.hb".to_string(), FetchedToken { token: decoded.split(":").nth(1).unwrap().to_string(), expiration: SystemTime::now() + Duration::from_millis(decoded.split(":").nth(2).map(|a| a.parse::<u64>().expect("Bad hb format")).unwrap_or(300000)) });
+    }
+
+    fn parse_ck_header(&mut self, data: &str) {
+        let decoded = String::from_utf8(base64::decode(data).unwrap()).unwrap();
+        self.continuation_key = Some(decoded.split(":").next().unwrap().to_string());
+    }
+
+    fn parse_prk_header(&mut self, data: &str) {
+        let decoded = String::from_utf8(base64::decode(data).unwrap()).unwrap();
+        self.password_reset_key = Some(decoded.split(":").next().unwrap().to_string());
     }
 }
 
@@ -239,6 +266,34 @@ pub struct AuthenticationExtras {
     pub new_state: Option<LoginState>,
 }
 
+pub struct CompanionDeviceInfo {
+    pub machine_id: String,
+    pub routing_info: String,
+    pub otp: String,
+    pub client_info: String,
+    pub device_id: String,
+    pub prk: String,
+}
+
+impl CompanionDeviceInfo {
+    fn headers(&self, headers: &mut HeaderMap) {
+        headers.insert("X-Apple-I-Companion-MD-RINFO", HeaderValue::from_str(&self.routing_info).unwrap());
+        headers.insert("X-Apple-I-Companion-MD-M", HeaderValue::from_str(&self.machine_id).unwrap());
+        headers.insert("X-Apple-I-Companion-MD", HeaderValue::from_str(&self.otp).unwrap());
+        headers.insert("X-MMe-Companion-Client-Info", HeaderValue::from_str(&self.client_info).unwrap());
+    }
+    
+    pub fn companion_body(&self) -> Vec<(&'static str, &str)> {
+        vec![
+            ("X-Apple-I-Companion-MD-RINFO", &self.routing_info),
+            ("X-Apple-I-Companion-MD-M", &self.machine_id),
+            ("X-Apple-I-Companion-MD", &self.otp),
+            ("X-Mme-Companion-Device-Id", &self.device_id),
+            ("X-Apple-I-PRK", &self.prk),
+        ]
+    }
+}
+
 // impl Send2FAToDevices {
 //     pub fn send_2fa_to_devices(&self) -> LoginResponse {
 //         self.account.send_2fa_to_devices().unwrap()
@@ -267,7 +322,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         let client = ClientBuilder::new()
             .cookie_store(true)
             .add_root_certificate(Certificate::from_der(APPLE_ROOT)?)
-            // .proxy(Proxy::https("https://192.168.99.29:8080").unwrap())
+            // .proxy(Proxy::https("https://10.128.23.68:8080").unwrap())
             // .danger_accept_invalid_certs(true)
             .http1_title_case_headers()
             .connection_verbose(true)
@@ -377,6 +432,21 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         )
     }
 
+    pub async fn relog(&mut self) -> Result<LoginState, Error> {
+        let Some(persisted) = self.persisted.as_ref() else { panic!("No saved state!") };
+        // we've elapsed, get new tokens...
+        let username = persisted.username.clone();
+        let (is_ck, hashed_password) = if let Some(ck) = &persisted.continuation_key {
+            let mut password_hasher = sha2::Sha256::new();
+            password_hasher.update(&ck.as_bytes());
+            let hashed_password = password_hasher.finalize();
+            (true, hashed_password.to_vec())
+        } else {
+            (false, persisted.hashed_password.clone().expect("You need to re-log."))
+        };
+        self.login_email_pass_inner(&username, &hashed_password, is_ck, None).await
+    }
+
     pub async fn get_token(&mut self, token: &str) -> Option<String> {
         let persisted = self.persisted.as_ref()?;
         let has_valid_token = if !persisted.tokens.is_empty() {
@@ -387,10 +457,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             false
         };
         if !has_valid_token {
-            // we've elapsed, get new tokens...
-            let username = persisted.username.clone();
-            let hashed_password = persisted.hashed_password.clone();
-            match self.login_email_pass(&username, hashed_password.as_ref()).await {
+            match self.relog().await {
                 Ok(LoginState::LoggedIn) => {},
                 _err => {
                     error!("Failed to refresh tokens, state {_err:?}");
@@ -429,6 +496,9 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             .send().await?;
 
         if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            error!("generate_verification_token failed: HTTP {} — body: {}", status, body);
             return Err(Error::AuthSrp)
         }
 
@@ -492,11 +562,12 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             .body(buffer)
             .send().await?;
 
-        if !res.status().is_success() {
+        let status = res.status();
+        let response = res.bytes().await?;
+        if !status.is_success() {
+            error!("circle failed: HTTP {} — body: {}", status, String::from_utf8_lossy(&response));
             return Err(Error::AuthSrp)
         }
-
-        let response = res.bytes().await?;
 
         Ok(plist::from_bytes(&response)?)
     }
@@ -610,6 +681,9 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             .send().await?;
 
         if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            error!("update_postdata failed: HTTP {} — body: {}", status, body);
             return Err(Error::AuthSrp)
         }
 
@@ -673,6 +747,9 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             .send().await?;
 
         if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
+            error!("teardown failed: HTTP {} — body: {}", status, body);
             return Err(Error::AuthSrp)
         }
 
@@ -683,6 +760,16 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         &mut self,
         username: &str,
         hashed_password: &[u8],
+    ) -> Result<LoginState, Error> {
+        self.login_email_pass_inner(username, hashed_password, false, None).await
+    }
+
+    pub async fn login_email_pass_inner(
+        &mut self,
+        username: &str,
+        hashed_password: &[u8],
+        is_continuation: bool,
+        companion: Option<CompanionDeviceInfo>,
     ) -> Result<LoginState, Error> {
         let srp_client = SrpClient::<Sha256>::new(&G_2048);
         let a: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
@@ -697,6 +784,9 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         );
         gsa_headers.insert("Accept", HeaderValue::from_str("*/*").unwrap());
         gsa_headers.extend(valid_anisette.get_gsservice_headers().into_iter().map(|(a, b)| (HeaderName::from_str(&a).unwrap(), HeaderValue::from_str(&b).unwrap())));
+        if let Some(companion) = &companion {
+            companion.headers(&mut gsa_headers);
+        }
 
         let request_id = Uuid::new_v4().to_string().to_uppercase();
 
@@ -705,7 +795,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         };
         let body = InitRequestBody {
             a_pub: plist::Value::Data(a_pub),
-            cpd: valid_anisette.get_cpd_data(&request_id),
+            cpd: valid_anisette.get_cpd_data(&request_id, is_continuation, &companion),
             operation: "init".to_string(),
             ps: vec!["s2k".to_string(), "s2k_fo".to_string()],
             username: username.to_string(),
@@ -762,7 +852,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         );
 
         let verifier: SrpClientVerifier<Sha256> = srp_client
-            .process_reply(&a, &username.as_bytes(), &password_buf, salt, b_pub, true)
+            .process_reply(&a, &username.as_bytes(), &password_buf, salt, b_pub, true, false)
             .unwrap();
 
         let m = verifier.proof();
@@ -770,7 +860,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         let body = ChallengeRequestBody {
             m: plist::Value::Data(m.to_vec()),
             c: c.to_string(),
-            cpd: valid_anisette.get_cpd_data(&request_id),
+            cpd: valid_anisette.get_cpd_data(&request_id, is_continuation, &companion),
             operation: "complete".to_string(),
             username: username.to_string(),
         };
@@ -810,7 +900,6 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             warn!("Resetting for changed username, was {} now is {}", current_persist.username, username);
         }
         current_persist.username = username.to_string();
-        current_persist.hashed_password = hashed_password.to_vec().into();
 
         let status = res.get("Status").unwrap().as_dictionary().unwrap();
 
@@ -832,6 +921,9 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         current_persist.username = decoded_spd.get("acname").expect("No account name?").as_string().unwrap().to_string();
         current_persist.dsid = decoded_spd.get("DsPrsId").ok_or(Error::BadSpd("No dsid!".to_string()))?.as_unsigned_integer().unwrap();
         current_persist.adsid = decoded_spd.get("adsid").ok_or(Error::BadSpd("No adsid!".to_string()))?.as_string().unwrap().to_string();
+        current_persist.continuation_key = decoded_spd.get("ck").and_then(|i| i.as_string()).map(|i| i.to_string());
+        current_persist.password_reset_key = decoded_spd.get("prk").and_then(|i| i.as_string()).map(|i| i.to_string());
+        current_persist.hashed_password = None;
         current_persist.first_name = decoded_spd.get("fn").and_then(|i| i.as_string()).map(|i| i.to_string());
         current_persist.last_name = decoded_spd.get("ln").and_then(|i| i.as_string()).map(|i| i.to_string());
         (self.update_persist)(&current_persist);
@@ -909,6 +1001,9 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             .send().await?;
 
         if !res.status().is_success() {
+            let status = res.status();
+            let response_body = res.text().await.unwrap_or_default();
+            error!("send_sms_2fa_to_devices failed: HTTP {} — body: {}", status, response_body);
             return Err(Error::AuthSrp);
         }
 
@@ -1045,6 +1140,14 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             account.parse_hb_header(hb.to_str().unwrap());
         }
 
+        if let Some(pet) = headers.get("X-Apple-I-CK") {
+            account.parse_ck_header(pet.to_str().unwrap());
+        }
+
+        if let Some(pet) = headers.get("X-Apple-I-PRK") {
+            account.parse_prk_header(pet.to_str().unwrap());
+        }
+
         if let Some(pet) = headers.get("X-Apple-PE-Token") {
             account.parse_pet_header(pet.to_str().unwrap());
             (self.update_persist)(account);
@@ -1098,6 +1201,12 @@ impl<T: AnisetteProvider> AppleAccount<T> {
 
         if let Some(hb) = res.headers().get("X-Apple-HB-Token") {
             account.parse_hb_header(hb.to_str().unwrap());
+        }
+        if let Some(pet) = res.headers().get("X-Apple-I-CK") {
+            account.parse_ck_header(pet.to_str().unwrap());
+        }
+        if let Some(pet) = res.headers().get("X-Apple-I-PRK") {
+            account.parse_prk_header(pet.to_str().unwrap());
         }
         if let Some(pet) = res.headers().get("X-Apple-PE-Token") {
             account.parse_pet_header(pet.to_str().unwrap());
